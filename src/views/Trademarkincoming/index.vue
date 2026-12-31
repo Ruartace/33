@@ -248,6 +248,9 @@
             <el-icon><DownloadIcon /></el-icon>
             上传通知书
           </el-button>
+          <el-button type="primary" @click="handleOpenLogDialog">
+            查看日志
+          </el-button>
         </div>
       </div>
 
@@ -460,11 +463,41 @@
       :summary="importResultSummary"
       :rows="importResultRows"
     />
+
+    <!-- 实时日志弹窗 -->
+    <el-dialog
+      v-model="logDialogVisible"
+      title="实时业务日志"
+      width="720px"
+      @close="handleLogDialogClose"
+    >
+      <div class="log-toolbar">
+        <el-button size="small" type="primary" @click="handleRefreshLogs">刷新</el-button>
+        <el-button size="small" @click="handleCopyLogs">复制日志</el-button>
+        <el-button size="small" @click="handleClearLogs">清空显示</el-button>
+        <el-button size="small" @click="paused = !paused">
+          {{ paused ? '恢复滚动' : '暂停滚动' }}
+        </el-button>
+      </div>
+      <div ref="logContainerRef" class="log-container">
+        <div
+          v-for="item in logs"
+          :key="item.id"
+          class="log-line"
+          :class="`log-${item.level}`"
+        >
+          <span class="log-time">{{ item.time }}</span>
+          <span class="log-level">{{ levelLabel(item.level) }}</span>
+          <span class="log-message">{{ item.message }}</span>
+        </div>
+        <div v-if="logs.length === 0" class="log-empty">暂无日志</div>
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, reactive, computed, onMounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   Search as SearchIcon,
@@ -1144,10 +1177,145 @@ watch(
   },
 )
 
+// ========== 实时业务日志（测试日志）==========
+const logVisible = ref(false)       // 按钮是否显示（403 时隐藏）
+const logDialogVisible = ref(false)
+const logs = ref([])
+const paused = ref(false)
+const logContainerRef = ref(null)
+let logLastId = 0
+let logTimer = null
+
+const levelLabel = (level) => {
+  const map = { success: '成功', info: '信息', warn: '提示', error: '异常' }
+  return map[level] || level || '信息'
+}
+
+const scrollLogToBottom = () => {
+  if (paused.value) return
+  nextTick(() => {
+    if (logContainerRef.value) {
+      logContainerRef.value.scrollTop = logContainerRef.value.scrollHeight
+    }
+  })
+}
+
+// 探测接口是否开启：200 显示按钮，403 隐藏按钮
+const probeLogEnabled = async () => {
+  try {
+    await TrademarkIncomingAPI.getTestLogs({ lastId: 0, limit: 1 })
+    logVisible.value = true
+  } catch (error) {
+    logVisible.value = false
+  }
+}
+
+const fetchLogsOnce = async () => {
+  const res = await TrademarkIncomingAPI.getTestLogs({ lastId: logLastId, limit: 500 })
+  const data = res?.data ?? res ?? {}
+  if (data.reset) {
+    logs.value = []
+  }
+  if (Array.isArray(data.logs) && data.logs.length > 0) {
+    logs.value = [...logs.value, ...data.logs]
+  }
+  if (data.lastId != null) {
+    logLastId = data.lastId
+  }
+  if (data.hasMore) {
+    await fetchLogsOnce()
+  }
+}
+
+const pollLogs = async () => {
+  try {
+    await fetchLogsOnce()
+    scrollLogToBottom()
+  } catch (error) {
+    if (error?.response?.status === 403) {
+      stopLogPolling()
+      logVisible.value = false
+      logDialogVisible.value = false
+    }
+  }
+}
+
+const startLogPolling = () => {
+  stopLogPolling()
+  // 30 秒自动轮询一次增量日志
+  logTimer = setInterval(pollLogs, 30000)
+}
+
+// 手动刷新：立即拉一次增量，不等下一次 30 秒轮询
+const handleRefreshLogs = async () => {
+  try {
+    await fetchLogsOnce()
+    scrollLogToBottom()
+    ElMessage.success('已刷新')
+  } catch (error) {
+    if (error?.response?.status === 403) {
+      stopLogPolling()
+      logDialogVisible.value = false
+    } else {
+      ElMessage.error('刷新失败')
+    }
+  }
+}
+
+const stopLogPolling = () => {
+  if (logTimer) {
+    clearInterval(logTimer)
+    logTimer = null
+  }
+}
+
+const handleOpenLogDialog = async () => {
+  logDialogVisible.value = true
+  paused.value = false
+  try {
+    const res = await TrademarkIncomingAPI.getTestLogs({ lastId: 0, limit: 500 })
+    const data = res?.data ?? res ?? {}
+    logs.value = Array.isArray(data.logs) ? data.logs : []
+    logLastId = data.lastId ?? 0
+    scrollLogToBottom()
+    startLogPolling()
+  } catch (error) {
+    if (error?.response?.status === 403) {
+      logVisible.value = false
+      logDialogVisible.value = false
+    }
+  }
+}
+
+const handleLogDialogClose = () => {
+  stopLogPolling()
+}
+
+const handleCopyLogs = async () => {
+  const text = logs.value
+    .map((item) => `${item.time} [${levelLabel(item.level)}] ${item.message}`)
+    .join('\n')
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('日志已复制')
+  } catch {
+    ElMessage.error('复制失败')
+  }
+}
+
+const handleClearLogs = () => {
+  logs.value = []
+}
+
 onMounted(() => {
   getList()
   fetchApplyTypeOptions()
   fetchUserOptions('')
+  probeLogEnabled()
+})
+
+onUnmounted(() => {
+  stopLogPolling()
 })
 </script>
 
@@ -1243,5 +1411,88 @@ onMounted(() => {
 :deep(.el-message-multiline) {
   white-space: pre-line;
   max-width: 60vw;
+}
+
+/* 实时日志弹窗样式 */
+.log-toolbar {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.log-container {
+  height: 400px;
+  overflow-y: auto;
+  background: #1e1e1e;
+  border-radius: 4px;
+  padding: 10px;
+  font-family: 'Courier New', monospace;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.log-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 0;
+}
+
+.log-time {
+  color: #888;
+  flex-shrink: 0;
+}
+
+.log-level {
+  flex-shrink: 0;
+  width: 36px;
+  text-align: center;
+}
+
+.log-message {
+  word-break: break-all;
+}
+
+.log-success .log-level,
+.log-success .log-message {
+  color: #67c23a;
+}
+
+.log-info .log-level,
+.log-info .log-message {
+  color: #d4d4d4;
+}
+
+.log-warn .log-level,
+.log-warn .log-message {
+  color: #e6a23c;
+}
+
+.log-error .log-level,
+.log-error .log-message {
+  color: #f56c6c;
+}
+
+.log-empty {
+  color: #888;
+  text-align: center;
+  padding: 40px 0;
+}
+
+/* 上传弹窗：文件名过长省略，不撑破弹窗 */
+:deep(.el-upload-list) {
+  width: 100%;
+  max-width: 100%;
+}
+
+:deep(.el-upload-list__item) {
+  max-width: 100%;
+  overflow: hidden;
+}
+
+:deep(.el-upload-list__item-name) {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 </style>

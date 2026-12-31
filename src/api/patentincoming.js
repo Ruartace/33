@@ -80,4 +80,12 @@ export const PatentIncomingAPI = {
       data,
     })
   },
+  // 轻量级实时业务日志（测试日志）：lastId=0 取全量，之后传上次响应的 data.lastId 增量拉取
+  getTestLogs(params = {}) {
+    return request({
+      url: '/ruidao/test-logs',
+      method: 'get',
+      params,
+    })
+  },
 }
